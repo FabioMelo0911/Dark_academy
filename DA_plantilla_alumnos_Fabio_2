@@ -1,0 +1,341 @@
+from conectar_logger import connect_to_mysql
+import mysql.connector
+from mysql.connector import errorcode
+from config import config
+
+
+def drop_database(cur, db_name):
+    SQL = f"DROP DATABASE IF EXISTS {db_name}"
+    try:
+        cur.execute(SQL)
+    except mysql.connector.Error as err:
+        print(f"Fallo al borrar la BDA: {err}")
+        return None
+    else:
+        print(f"BDA {db_name} borrada (si existía)")
+        return True
+
+
+def create_database(cur, db_name, cset, col):
+    SQL = f"""
+    CREATE DATABASE IF NOT EXISTS {db_name}
+    CHARACTER SET {cset}
+    COLLATE {col}
+    """
+    try:
+        cur.execute(SQL)
+    except mysql.connector.Error as err:
+        print(f"Fallo al crear la BDA: {err}")
+        exit(1)
+    else:
+        print(f"BDA {db_name} creada")
+        return True
+
+
+def use_database(conn, cur, db_name):
+    try:
+        cur.execute(f"USE {db_name}")
+        conn.database = db_name
+    except mysql.connector.Error as err:
+        print(f"No se pudo usar la BDA {db_name}: {err}")
+        exit(1)
+    else:
+        return True
+
+
+def insert_multiple(cur, tabla, valores):
+    n_campos = len(valores[0])
+    sql_insert = f"INSERT INTO {tabla} VALUES ({'%s, ' * (n_campos - 1) + '%s'})"
+    try:
+        cur.executemany(sql_insert, valores)
+    except mysql.connector.Error as err:
+        print(f"Error insertando en {tabla}: {err.msg}")
+        return None
+    else:
+        return True
+
+
+def crea_funcion(cur, sql):
+    try:
+        cur.execute(sql)
+    except mysql.connector.Error as err:
+        print(err.msg)
+        return None
+    else:
+        return True
+
+
+def comprueba_expediente(cur, exp):
+    try:
+        cur.execute("SELECT expediente_correcto(%s)", (exp,))
+        res = cur.fetchone()
+        return res[0]
+    except mysql.connector.Error as err:
+        print(err.msg)
+        return None
+
+
+def pasan_curso(cur):
+    lista_expedientes_pasan = []
+
+    sql = """
+        SELECT expediente, AVG(nota) AS media, COUNT(nota) AS n_notas
+        FROM notas
+        WHERE nota IS NOT NULL
+        GROUP BY expediente
+    """
+    cur.execute(sql)
+    alumnos_stats = cur.fetchall()
+
+    cur.execute("SELECT COUNT(*) FROM alumnos")
+    total = cur.fetchone()[0]
+
+    for expediente, media, n_notas in alumnos_stats:
+        if n_notas == 5 and media >= 6:
+            lista_expedientes_pasan.append(expediente)
+
+    return {
+        "pasan": lista_expedientes_pasan,
+        "porcentaje": (len(lista_expedientes_pasan) / total) if total else 0.0
+    }
+
+
+def imprimir_tabla(cur, tabla):
+    try:
+        cur.execute(f"SELECT * FROM {tabla}")
+        filas = cur.fetchall()
+        print(f"\n--- {tabla} ({len(filas)} filas) ---")
+        for f in filas:
+            print(f)
+    except mysql.connector.Error as err:
+        print(f"ERROR leyendo {tabla}: {err.msg}")
+
+
+if __name__ == "__main__":
+
+    # 1) Conectar
+    cnx = connect_to_mysql(config, attempts=3)
+    if not cnx or not cnx.is_connected():
+        print("No se pudo conectar")
+        exit(1)
+    cur = cnx.cursor()
+    print("Conectado")
+
+    # 2) Crear BD desde "otra" BD para poder borrar sin usarla
+    DB_NAME = "Dark_Academy_Fabio"
+
+    # Cambiar a information_schema (o mysql si no deja)
+    try:
+        cur.execute("USE information_schema")
+    except mysql.connector.Error:
+        cur.execute("USE mysql")
+
+    drop_database(cur, DB_NAME)
+    cnx.commit()
+
+    create_database(cur, DB_NAME, "utf8mb4", "utf8mb4_spanish_ci")
+    use_database(cnx, cur, DB_NAME)
+    print(f"BDA {DB_NAME} lista para usar")
+
+    # 3) Tablas
+    TABLES = {
+        "alumnos": """
+            CREATE TABLE IF NOT EXISTS alumnos(
+                expediente CHAR(8) PRIMARY KEY,
+                nombre VARCHAR(30) NOT NULL,
+                apellidos VARCHAR(50) NOT NULL
+            )
+        """,
+        "modulos": """
+            CREATE TABLE IF NOT EXISTS modulos(
+                codigo VARCHAR(5) PRIMARY KEY,
+                nombre VARCHAR(30) NOT NULL
+            )
+        """,
+        "notas": """
+            CREATE TABLE IF NOT EXISTS notas(
+                expediente CHAR(8),
+                codigo VARCHAR(5),
+                nota INTEGER UNSIGNED,
+                PRIMARY KEY (expediente, codigo),
+                CONSTRAINT fk_expediente
+                    FOREIGN KEY (expediente)
+                    REFERENCES alumnos(expediente)
+                    ON DELETE CASCADE ON UPDATE CASCADE,
+                CONSTRAINT fk_codigo
+                    FOREIGN KEY (codigo)
+                    REFERENCES modulos(codigo)
+                    ON DELETE CASCADE ON UPDATE CASCADE
+            )
+        """,
+        "auditoria_notas": """
+            CREATE TABLE IF NOT EXISTS auditoria_notas(
+                id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                expediente_old CHAR(8),
+                codigo_old VARCHAR(5),
+                nota_old INTEGER UNSIGNED,
+                expediente_new CHAR(8),
+                codigo_new VARCHAR(5),
+                nota_new INTEGER UNSIGNED,
+                usuario VARCHAR(50) NOT NULL,
+                cuando DATETIME NOT NULL,
+                operacion ENUM('insert','update','delete') NOT NULL
+            )
+        """
+    }
+
+    print("\nCreando tablas...")
+
+    # orden por FK: alumnos, modulos, notas, auditoria_notas
+    orden_tablas = ["alumnos", "modulos", "notas", "auditoria_notas"]
+
+    for t in orden_tablas:
+        try:
+            # si quieres limpiar, usa IF EXISTS (y NO rompe con raise_on_warnings=False)
+            cur.execute(f"DROP TABLE IF EXISTS {t}")
+            cur.execute(TABLES[t])
+            cnx.commit()
+            print(f"Tabla {t}: OK")
+        except mysql.connector.Error as err:
+            cnx.rollback()
+            print(f"Tabla {t}: ERROR -> {err.msg}")
+            exit(1)
+
+    cur.execute("SHOW TABLES")
+    print("Tablas creadas:", cur.fetchall())
+
+    # 4) Triggers (UNA SOLA VEZ y ANTES de insertar)
+    TRIGGERS = {
+        "auditoria_notas_insert": """
+            CREATE TRIGGER auditoria_notas_insert AFTER INSERT ON notas
+            FOR EACH ROW
+                INSERT INTO auditoria_notas
+                VALUES (NULL, NULL, NULL, NULL,
+                        NEW.expediente, NEW.codigo, NEW.nota,
+                        USER(), NOW(), 'insert')
+        """,
+        "auditoria_notas_update": """
+            CREATE TRIGGER auditoria_notas_update AFTER UPDATE ON notas
+            FOR EACH ROW
+                INSERT INTO auditoria_notas
+                VALUES (NULL, OLD.expediente, OLD.codigo, OLD.nota,
+                        NEW.expediente, NEW.codigo, NEW.nota,
+                        USER(), NOW(), 'update')
+        """,
+        "auditoria_notas_delete": """
+            CREATE TRIGGER auditoria_notas_delete AFTER DELETE ON notas
+            FOR EACH ROW
+                INSERT INTO auditoria_notas
+                VALUES (NULL, OLD.expediente, OLD.codigo, OLD.nota,
+                        NULL, NULL, NULL,
+                        USER(), NOW(), 'delete')
+        """
+    }
+
+    print("\nCreando triggers...")
+    for name, sql in TRIGGERS.items():
+        try:
+            cur.execute(f"DROP TRIGGER IF EXISTS {name}")
+            cur.execute(sql)
+            cnx.commit()
+            print(f"Trigger {name}: OK")
+        except mysql.connector.Error as err:
+            cnx.rollback()
+            print(f"Trigger {name}: ERROR -> {err.msg}")
+            exit(1)
+
+    # 5) Inserts
+    valores_alumnos = [
+        ('11111111', 'Alexia', 'Núñez Pérez'),
+        ('22222222', 'Rosa', 'Fernández Oliva'),
+        ('33333333', 'Peter', 'Linuesa Jiménez'),
+        ('44444444', 'Juan Carlos', 'Wesnoth The Second'),
+        ('55555555', 'Federico', 'Muñoz Ferrer')
+    ]
+    if not insert_multiple(cur, "alumnos", valores_alumnos):
+        cnx.rollback()
+        exit(1)
+    cnx.commit()
+    print("registros en tabla alumnos insertados correctamente")
+
+    valores_modulos = [
+        ('QP', 'Quirománcia Práctica'),
+        ('MR', 'Mortum Redivivus'),
+        ('RF', 'Refactorización Zómbica'),
+        ('ARF', 'Ampliación de RF'),
+        ('OP', 'Orquestación de Plagas')
+    ]
+    if not insert_multiple(cur, "modulos", valores_modulos):
+        cnx.rollback()
+        exit(1)
+    cnx.commit()
+    print("registros en tabla modulos insertados correctamente")
+
+    valores_notas = [
+        ('11111111', 'QP', 5), ('11111111', 'MR', 7),
+        ('11111111', 'RF', 6), ('11111111', 'ARF', 9),
+        ('11111111', 'OP', 7), ('22222222', 'QP', None),
+        ('22222222', 'MR', 5), ('22222222', 'RF', 5),
+        ('22222222', 'ARF', 6), ('22222222', 'OP', None),
+        ('33333333', 'QP', 9), ('33333333', 'MR', 5),
+        ('33333333', 'RF', 6), ('33333333', 'ARF', 4),
+        ('33333333', 'OP', 6), ('44444444', 'QP', 4),
+        ('44444444', 'MR', 6), ('44444444', 'RF', 8),
+        ('44444444', 'ARF', 6), ('44444444', 'OP', 5),
+        ('55555555', 'QP', 8), ('55555555', 'MR', 4),
+        ('55555555', 'RF', None), ('55555555', 'ARF', None),
+        ('55555555', 'OP', 4)
+    ]
+    if not insert_multiple(cur, "notas", valores_notas):
+        cnx.rollback()
+        exit(1)
+    cnx.commit()
+    print("registros en tabla notas insertados correctamente")
+
+    # 6) Probar triggers con update y delete
+    try:
+        cur.execute("UPDATE notas SET nota = 10 WHERE expediente=%s AND codigo=%s", ('11111111', 'QP'))
+        cur.execute("DELETE FROM notas WHERE expediente=%s AND codigo=%s", ('22222222', 'MR'))
+        cnx.commit()
+    except mysql.connector.Error as err:
+        cnx.rollback()
+        print(f"ERROR en update/delete: {err.msg}")
+        exit(1)
+
+    # 7) Mostrar tablas
+    for t in ["alumnos", "modulos", "notas", "auditoria_notas"]:
+        imprimir_tabla(cur, t)
+
+    # 8) Función servidor
+    SQL_FUNCION = """
+    CREATE FUNCTION expediente_correcto(exp CHAR(8)) RETURNS BOOLEAN
+    DETERMINISTIC
+    NO SQL
+    RETURN (exp REGEXP '^[0-9]{8}$')
+    """
+    try:
+        cur.execute("DROP FUNCTION IF EXISTS expediente_correcto")
+        if not crea_funcion(cur, SQL_FUNCION):
+            cnx.rollback()
+            exit(1)
+        cnx.commit()
+        print("\nFunción expediente_correcto creada")
+    except mysql.connector.Error as err:
+        cnx.rollback()
+        print(f"ERROR creando función: {err.msg}")
+        exit(1)
+
+    # 9) Probar función
+    for exp in ['11112222', 'XXXYYYZZ']:
+        ok = comprueba_expediente(cur, exp)
+        print(f"{exp} -> {ok}")
+
+    # 10) pasan_curso
+    res = pasan_curso(cur)
+    print("\nPasan a 2º:", res["pasan"])
+    print(f"Porcentaje: {res['porcentaje']*100:.2f}%")
+
+    # cerrar
+    cur.close()
+    cnx.close()
+    print("\nConexión cerrada")
